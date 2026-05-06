@@ -94,7 +94,26 @@ OpenCode stores usage data in:
 - **Messages**: `~/.local/share/opencode/storage/message/{sessionID}/msg_{messageID}.json`
 - **Sessions**: `~/.local/share/opencode/storage/session/{projectHash}/{sessionID}.json`
 
-Each message file contains token counts (`input`, `output`, `cache.read`, `cache.write`) and model information.
+> **Note:** As of February 2026, OpenCode also stores data in a SQLite database at `~/.local/share/opencode/opencode.db`. This fork reads from both the legacy JSON files and the SQLite database, with DB entries taking precedence on ID collisions.
+
+## Development / Manual Installation
+
+If you are running this from a local fork (e.g. after a container rebuild), build the package and create a shell wrapper manually:
+
+```bash
+# 1. Install dependencies
+cd /workspaces/ccusage && pnpm install
+
+# 2. Build
+cd /workspaces/ccusage/apps/opencode && pnpm run build
+
+# 3. Create wrapper
+cat > /home/node/.local/share/pnpm/ccusage-opencode << 'EOF'
+#!/bin/sh
+exec node /workspaces/ccusage/apps/opencode/dist/index.js "$@"
+EOF
+chmod +x /home/node/.local/share/pnpm/ccusage-opencode
+```
 
 ## Documentation
 
