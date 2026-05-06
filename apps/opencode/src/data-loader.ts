@@ -8,13 +8,17 @@
  * @module data-loader
  */
 
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { DatabaseSync } from 'node:sqlite';
 import { isDirectorySync } from 'path-type';
 import { glob } from 'tinyglobby';
 import * as v from 'valibot';
+
+import { logger } from './logger.ts';
 
 /**
  * Default OpenCode data directory path (~/.local/share/opencode)
@@ -211,11 +215,54 @@ function convertOpenCodeSessionToMetadata(
 	};
 }
 
+function loadOpenCodeSessionsFromDb(openCodePath: string): Map<string, LoadedSessionMetadata> {
+	const dbPath = path.join(openCodePath, 'opencode.db');
+	if (!existsSync(dbPath)) {
+		return new Map();
+	}
+
+	try {
+		const db = new DatabaseSync(dbPath, { open: true });
+		try {
+			const rows = db
+				.prepare('SELECT id, parent_id, title, project_id, directory FROM session')
+				.all() as Array<{
+				id: string;
+				parent_id: string | null;
+				title: string;
+				project_id: string;
+				directory: string;
+			}>;
+
+			const sessionMap = new Map<string, LoadedSessionMetadata>();
+			for (const row of rows) {
+				const metadata: LoadedSessionMetadata = {
+					id: row.id,
+					parentID: row.parent_id,
+					title: row.title ?? row.id,
+					projectID: row.project_id ?? 'unknown',
+					directory: row.directory ?? 'unknown',
+				};
+				sessionMap.set(metadata.id, metadata);
+			}
+			return sessionMap;
+		} finally {
+			db.close();
+		}
+	} catch (error) {
+		logger.warn('Failed to load OpenCode sessions from DB:', error);
+		return new Map();
+	}
+}
+
 export async function loadOpenCodeSessions(): Promise<Map<string, LoadedSessionMetadata>> {
 	const openCodePath = getOpenCodePath();
 	if (openCodePath == null) {
 		return new Map();
 	}
+
+	// Load from DB first (takes precedence)
+	const sessionMap = loadOpenCodeSessionsFromDb(openCodePath);
 
 	const sessionsDir = path.join(
 		openCodePath,
@@ -224,15 +271,13 @@ export async function loadOpenCodeSessions(): Promise<Map<string, LoadedSessionM
 	);
 
 	if (!isDirectorySync(sessionsDir)) {
-		return new Map();
+		return sessionMap;
 	}
 
 	const sessionFiles = await glob('**/*.json', {
 		cwd: sessionsDir,
 		absolute: true,
 	});
-
-	const sessionMap = new Map<string, LoadedSessionMetadata>();
 
 	for (const filePath of sessionFiles) {
 		const session = await loadOpenCodeSession(filePath);
@@ -242,10 +287,66 @@ export async function loadOpenCodeSessions(): Promise<Map<string, LoadedSessionM
 		}
 
 		const metadata = convertOpenCodeSessionToMetadata(session);
-		sessionMap.set(metadata.id, metadata);
+		if (!sessionMap.has(metadata.id)) {
+			sessionMap.set(metadata.id, metadata);
+		}
 	}
 
 	return sessionMap;
+}
+
+function loadOpenCodeMessagesFromDb(openCodePath: string): {
+	entries: LoadedUsageEntry[];
+	seenIds: Set<string>;
+} {
+	const dbPath = path.join(openCodePath, 'opencode.db');
+	if (!existsSync(dbPath)) {
+		return { entries: [], seenIds: new Set() };
+	}
+
+	try {
+		const db = new DatabaseSync(dbPath, { open: true });
+		try {
+			const rows = db.prepare('SELECT id, session_id, data FROM message').all() as Array<{
+				id: string;
+				session_id: string;
+				data: string;
+			}>;
+
+			const entries: LoadedUsageEntry[] = [];
+			const seenIds = new Set<string>();
+
+			for (const row of rows) {
+				const data: unknown = JSON.parse(row.data);
+				const message = {
+					id: row.id,
+					sessionID: row.session_id,
+					...(typeof data === 'object' && data !== null ? data : {}),
+				};
+				const parsed = v.parse(openCodeMessageSchema, message);
+
+				// Skip messages with no tokens
+				if (parsed.tokens == null || (parsed.tokens.input === 0 && parsed.tokens.output === 0)) {
+					continue;
+				}
+
+				// Skip if no provider or model
+				if (parsed.providerID == null || parsed.modelID == null) {
+					continue;
+				}
+
+				seenIds.add(parsed.id);
+				entries.push(convertOpenCodeMessageToUsageEntry(parsed));
+			}
+
+			return { entries, seenIds };
+		} finally {
+			db.close();
+		}
+	} catch (error) {
+		logger.warn('Failed to load OpenCode messages from DB:', error);
+		return { entries: [], seenIds: new Set() };
+	}
 }
 
 /**
@@ -264,8 +365,11 @@ export async function loadOpenCodeMessages(): Promise<LoadedUsageEntry[]> {
 		OPENCODE_MESSAGES_DIR_NAME,
 	);
 
+	// Load from DB first (takes precedence)
+	const { entries, seenIds } = loadOpenCodeMessagesFromDb(openCodePath);
+
 	if (!isDirectorySync(messagesDir)) {
-		return [];
+		return entries;
 	}
 
 	// Find all message JSON files
@@ -273,9 +377,6 @@ export async function loadOpenCodeMessages(): Promise<LoadedUsageEntry[]> {
 		cwd: messagesDir,
 		absolute: true,
 	});
-
-	const entries: LoadedUsageEntry[] = [];
-	const dedupeSet = new Set<string>();
 
 	for (const filePath of messageFiles) {
 		const message = await loadOpenCodeMessage(filePath);
@@ -294,12 +395,12 @@ export async function loadOpenCodeMessages(): Promise<LoadedUsageEntry[]> {
 			continue;
 		}
 
-		// Deduplicate by message ID
+		// Deduplicate by message ID (DB entries take precedence)
 		const dedupeKey = `${message.id}`;
-		if (dedupeSet.has(dedupeKey)) {
+		if (seenIds.has(dedupeKey)) {
 			continue;
 		}
-		dedupeSet.add(dedupeKey);
+		seenIds.add(dedupeKey);
 
 		const entry = convertOpenCodeMessageToUsageEntry(message);
 		entries.push(entry);
